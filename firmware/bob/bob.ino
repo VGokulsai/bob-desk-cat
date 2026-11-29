@@ -29,6 +29,10 @@
 //   - asleep for a bit, he really dreams: the screen dives into his closed eye and opens one of three
 //     pixel dreams (a rooftop walk with a ginger cat under the moon, dinner at home, paddling through the
 //     stars), a different one each nap. A pat or a clap pulls him out of it, back through his eye
+//   - time of day (demo clock until he has WiFi, see CLOCK_START_HOUR): late at night (23:00-06:00) he is
+//     sleepy: half-shut eyes, droopy ears, slower and longer blinks, yawns on his own, naps twice as soon.
+//     In the morning (06:00-10:00) he is perky: bright sparkly eyes whatever his mood, stays up twice as long
+//   - bored: left alone until nap time, he looks left and right, sighs, taps the glass with a paw, then dozes
 
 #include <Arduino_GFX_Library.h>
 #include "bob_faces.h"   // face_idle, face_blink, face_half, face_talk, face_lick, face_irritated (240x240)
@@ -100,6 +104,25 @@ const int DREAM_IRIS_MS = 600;    // the dream opening out of it
 const int EYE_X = 60, EYE_Y = 128;   // his closed left eye on the 240x240 face
 // sparkle spots (x, y, radius) on the 240x240 face, nudge if they miss the pupils
 const int SPARK[4][3] = { {77, 84, 4}, {70, 97, 2}, {157, 84, 4}, {150, 97, 2} };
+// time of day: sleepy at night, perky in the morning
+// TODO: Bob has no WiFi or clock battery yet, so this is a DEMO clock: it reads CLOCK_START_HOUR at power-up and
+// counts on with millis(). Set the hour over USB serial by typing h23 (or h8) + Enter. Swap in NTP
+// (configTime + getLocalTime) once he gets WiFi.
+const int CLOCK_START_HOUR = 12;
+const int NIGHT_FROM = 23, NIGHT_TO = 6;   // night = 23:00 to 05:59
+const int MORNING_TO = 10;                 // morning = 06:00 to 09:59
+const int NIGHT_BLINK_SLOW = 2;            // night: blinks come this many times further apart...
+const int NIGHT_BLINK_SHUT_MS = 350;       // ...and his eyes stay shut this long each blink (day: 90)
+const unsigned long NIGHT_YAWN_MIN_MS = 40000, NIGHT_YAWN_MAX_MS = 90000;   // night: yawns on his own
+const int NIGHT_NAP_DIV = 2;               // night: naps this many times sooner
+const int MORNING_NAP_MUL = 2;             // morning: stays up this many times longer
+// bored: left alone until nap time, he looks around, sighs, taps the screen with a paw, then dozes off
+const int LOOK_SHIFT = 14;                 // how far his face turns to look left/right (px)
+const int LOOK_MS = 700;                   // how long he looks each way
+const int SIGH_HI = 320, SIGH_LO = 140, SIGH_MS = 600;   // the sigh: a tone sliding down
+const int PAW_X = 150, PAW_R = 26;         // the paw that taps the glass (centre x, size)
+const int PAW_TAPS = 2, PAW_UP = 70;       // taps, and how high the paw comes up the screen (px)
+const int DOZE_MS = 900;                   // half-shut eyes before he's out
 
 // ---------- tune these on the real board ----------
 int TOUCH_THRESHOLD = 0;      // set in setup() from a no-touch reading
@@ -130,13 +153,28 @@ int mood = MOOD_START;
 int band = BAND_OK;                   // set from mood in setup()
 unsigned long lastDecay = 0, nextPurr = 0;
 
+const int TOD_NIGHT = 0, TOD_MORNING = 1, TOD_DAY = 2;   // plain ints, same reason
+long clockShiftMin = 0;                                    // moved by the serial "h" command
+unsigned long nextYawn = 0;
+int hourNow() {
+  long m = (long)CLOCK_START_HOUR * 60 + (long)(millis() / 60000) + clockShiftMin;
+  return (int)(((m / 60) % 24 + 24) % 24);
+}
+void setHour(int h) { clockShiftMin += (long)(constrain(h, 0, 23) - hourNow()) * 60; }
+int todOf(int h) { return (h >= NIGHT_FROM || h < NIGHT_TO) ? TOD_NIGHT : (h < MORNING_TO ? TOD_MORNING : TOD_DAY); }
+int tod = TOD_DAY;
+
 int bandOf(int m) { return m >= MOOD_HAPPY ? BAND_HAPPY : (m < MOOD_LONELY ? BAND_LONELY : BAND_OK); }
-int earRest() { return band == BAND_LONELY ? EAR_REST - EAR_DROOP : EAR_REST; }
+int earRest() { return (band == BAND_LONELY || tod == TOD_NIGHT) ? EAR_REST - EAR_DROOP : EAR_REST; }
 unsigned long chatGap() {
   return band == BAND_LONELY ? random(LONELY_CHAT_MIN_MS, LONELY_CHAT_MAX_MS) : random(CHAT_MIN_MS, CHAT_MAX_MS);
 }
 unsigned long blinkGap() {
-  return band == BAND_HAPPY ? random(HAPPY_BLINK_MIN_MS, HAPPY_BLINK_MAX_MS) : random(BLINK_MIN_MS, BLINK_MAX_MS);
+  unsigned long g = band == BAND_HAPPY ? random(HAPPY_BLINK_MIN_MS, HAPPY_BLINK_MAX_MS) : random(BLINK_MIN_MS, BLINK_MAX_MS);
+  return tod == TOD_NIGHT ? g * NIGHT_BLINK_SLOW : g;
+}
+unsigned long sleepAfter() {
+  return tod == TOD_NIGHT ? SLEEP_AFTER_MS / NIGHT_NAP_DIV : (tod == TOD_MORNING ? SLEEP_AFTER_MS * MORNING_NAP_MUL : SLEEP_AFTER_MS);
 }
 
 // draw one face picture, shifted dx pixels left/right (for the rub)
@@ -148,8 +186,12 @@ void showFace(const uint16_t *img, int dx = 0, bool sparkle = false) {
   if (asleep) { gfx->setTextColor(0x8410); gfx->setTextSize(3); gfx->setCursor(185, 30); gfx->print("z"); }
 }
 
-// resting face for his mood: lonely = half-shut, no sparkles
-void open() { if (band == BAND_LONELY) showFace(face_half); else showFace(face_idle, 0, true); }
+// resting face for his mood and the hour: morning = bright and sparkly whatever his mood,
+// night or lonely = half-shut, no sparkles
+void open() {
+  if (tod != TOD_MORNING && (band == BAND_LONELY || tod == TOD_NIGHT)) showFace(face_half);
+  else showFace(face_idle, 0, true);
+}
 void restEars() { earL.write(earRest()); earR.write(earRest()); }
 
 // change mood; if the band changes, show the new resting face and ears (not while asleep)
@@ -316,6 +358,36 @@ void irritated() {
   open();
 }
 
+// his paw pressed against the glass, pad side on: drawn from shapes, no stored picture (flash is nearly full)
+void drawPaw(int y) {
+  gfx->fillEllipse(PAW_X, y, PAW_R, PAW_R * 11 / 10, 0xFFFF);
+  for (int k = 0; k < 2; k++) gfx->drawEllipse(PAW_X, y, PAW_R - k, PAW_R * 11 / 10 - k, 0x18C3);
+  gfx->fillEllipse(PAW_X, y + PAW_R / 4, PAW_R * 4 / 10, PAW_R * 3 / 10, 0xF476);   // big pad (pink, like his ears)
+  for (int t = -1; t <= 1; t++)                                                         // three toe beans
+    gfx->fillCircle(PAW_X + t * PAW_R * 45 / 100, y - PAW_R * (t ? 35 : 55) / 100, PAW_R / 5, 0xF476);
+}
+
+// bored: nobody has been here for a while. He looks left, looks right, sighs,
+// taps the glass with a paw like "anyone there?", then gives up and dozes off.
+void bored() {
+  for (int side = -1; side <= 1; side += 2) {
+    showFace(face_idle, side * LOOK_SHIFT, true);
+    earL.write(EAR_REST + side * EAR_TILT); earR.write(EAR_REST + side * EAR_TILT);
+    delay(LOOK_MS);
+  }
+  showFace(face_half); earL.write(earRest() - EAR_DROOP); earR.write(earRest() - EAR_DROOP);   // the sigh
+  for (int i = 0; i <= 10; i++) { ledcWriteTone(PIN_SPEAKER, SIGH_HI - (SIGH_HI - SIGH_LO) * i / 10); delay(SIGH_MS / 10); }
+  ledcWriteTone(PIN_SPEAKER, 0);
+  restEars();
+  for (int k = 0; k < PAW_TAPS; k++) {                     // paw comes up, taps the glass, drops back
+    for (int s = 0; s <= 4; s++) { showFace(face_idle); drawPaw(240 + PAW_R - PAW_UP * s / 4); delay(30); }
+    tone_ms(900, 15);                                      // tap
+    for (int s = 4; s >= 0; s--) { showFace(face_idle); drawPaw(240 + PAW_R - PAW_UP * s / 4); delay(30); }
+  }
+  micQuietUntil = millis() + 600;
+  showFace(face_half); delay(DOZE_MS);                     // eyes getting heavy
+}
+
 // remember this pat; true if it's the IRRITATE_PATS-th one inside IRRITATE_WINDOW_MS
 unsigned long patTimes[IRRITATE_PATS];   // newest first
 int patCount = 0;
@@ -348,6 +420,7 @@ void setup() {
   ledcAttach(PIN_SPEAKER, 2000, 8);
   earL.attach(PIN_EAR_L); earR.attach(PIN_EAR_R); tail.attach(PIN_TAIL);
   band = bandOf(mood);
+  tod = todOf(hourNow());
   naps = random(dream::SCENES);             // first nap's dream is random, then they take turns
   restEars(); tail.write(TAIL_REST);
 
@@ -361,10 +434,18 @@ void setup() {
   lastActivity = lastDecay = millis(); nextBlink = millis() + 3000;
   nextChat = millis() + chatGap();
   nextPurr = millis() + random(HAPPY_PURR_MIN_MS, HAPPY_PURR_MAX_MS);
+  nextYawn = millis() + random(NIGHT_YAWN_MIN_MS, NIGHT_YAWN_MAX_MS);
 }
 
 void loop() {
   unsigned long now = millis();
+
+  if (Serial.available() && Serial.read() == 'h') {         // demo clock: "h23" sets the hour
+    setHour(Serial.parseInt());
+    Serial.printf("clock now %02d:00\n", hourNow());
+  }
+  int t = todOf(hourNow());
+  if (t != tod) { tod = t; if (!asleep) { open(); restEars(); } }   // night fell / morning came
 
   if (touchRead(PIN_TOUCH) > TOUCH_THRESHOLD) {             // pat on the head
     wake();
@@ -400,12 +481,18 @@ void loop() {
   }
 
   if (!asleep && now > nextBlink) {                        // blink: half, shut, half, open
-    showFace(face_half); delay(40); showFace(face_blink); delay(90);
+    showFace(face_half); delay(40); showFace(face_blink); delay(tod == TOD_NIGHT ? NIGHT_BLINK_SHUT_MS : 90);
     showFace(face_half); delay(40); open();
     nextBlink = now + blinkGap();
   }
 
-  if (!asleep && now - lastActivity > SLEEP_AFTER_MS) {    // nap time
+  if (!asleep && millis() > nextYawn) {                    // night: a sleepy yawn on his own
+    if (tod == TOD_NIGHT) { yawnAndStretch(); open(); }
+    nextYawn = millis() + random(NIGHT_YAWN_MIN_MS, NIGHT_YAWN_MAX_MS);
+  }
+
+  if (!asleep && now - lastActivity > sleepAfter()) {      // nobody came: bored, then nap time
+    bored();
     asleep = true; showFace(face_blink);
     sleptAt = millis();
     lastDecay = millis();                                  // first nap point comes a full minute in
