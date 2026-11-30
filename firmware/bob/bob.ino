@@ -33,6 +33,8 @@
 //     sleepy: half-shut eyes, droopy ears, slower and longer blinks, yawns on his own, naps twice as soon.
 //     In the morning (06:00-10:00) he is perky: bright sparkly eyes whatever his mood, stays up twice as long
 //   - bored: left alone until nap time, he looks left and right, sighs, taps the glass with a paw, then dozes
+//   - keep your hand on his head after the rub and he melts: eyes shut, ears back, slow purr, until you lift it.
+//     A pat only counts when your hand comes down, so a held hand is one pat, not a string of them that annoys him
 
 #include <Arduino_GFX_Library.h>
 #include "bob_faces.h"   // face_idle, face_blink, face_half, face_talk, face_lick, face_irritated (240x240)
@@ -123,6 +125,11 @@ const int SIGH_HI = 320, SIGH_LO = 140, SIGH_MS = 600;   // the sigh: a tone sli
 const int PAW_X = 150, PAW_R = 26;         // the paw that taps the glass (centre x, size)
 const int PAW_TAPS = 2, PAW_UP = 70;       // taps, and how high the paw comes up the screen (px)
 const int DOZE_MS = 900;                   // half-shut eyes before he's out
+// melt: hand still on his head after the rub
+const int HOLD_EAR = 30;                   // ears lean back this much (degrees)
+const int HOLD_TAIL = 12;                  // slow, small tail sway
+const int HOLD_STEP_MS = 450;              // slower purr than the rub
+const unsigned long HOLD_MAX_MS = 30000;   // gives up after this, so a stuck touch pad can't freeze him
 
 // ---------- tune these on the real board ----------
 int TOUCH_THRESHOLD = 0;      // set in setup() from a no-touch reading
@@ -142,6 +149,7 @@ struct Servo {
   }
 };
 Servo earL, earR, tail;
+bool HOLD_wasTouching = false;     // pats count when the hand comes down, not every loop while it stays
 unsigned long lastActivity = 0, nextBlink = 0, nextChat = 0, nextDream = 0;
 unsigned long micQuietUntil = 0;   // ignore the mic right after Bob makes a sound, or he hears himself as a clap
 bool asleep = false;
@@ -388,6 +396,23 @@ void bored() {
   showFace(face_half); delay(DOZE_MS);                     // eyes getting heavy
 }
 
+// hand still on his head after the rub: he melts into it until the hand lifts (or HOLD_MAX_MS passes)
+bool HOLD_down() { return touchRead(PIN_TOUCH) > TOUCH_THRESHOLD; }
+void HOLD_melt() {
+  showFace(face_blink);
+  earL.write(EAR_REST - HOLD_EAR); earR.write(EAR_REST - HOLD_EAR);
+  for (unsigned long t0 = millis(), i = 0; HOLD_down() && millis() - t0 < HOLD_MAX_MS; i++) {
+    tail.write(TAIL_REST + ((i % 2) ? HOLD_TAIL : -HOLD_TAIL));
+    ledcWriteTone(PIN_SPEAKER, (i % 2) ? PURR_HIGH : PURR_LOW);
+    delay(HOLD_STEP_MS);
+  }
+  ledcWriteTone(PIN_SPEAKER, 0);
+  restEars(); tail.write(TAIL_REST);
+  micQuietUntil = millis() + 600;
+  open();
+  lastActivity = lastDecay = millis();
+}
+
 // remember this pat; true if it's the IRRITATE_PATS-th one inside IRRITATE_WINDOW_MS
 unsigned long patTimes[IRRITATE_PATS];   // newest first
 int patCount = 0;
@@ -447,11 +472,14 @@ void loop() {
   int t = todOf(hourNow());
   if (t != tod) { tod = t; if (!asleep) { open(); restEars(); } }   // night fell / morning came
 
-  if (touchRead(PIN_TOUCH) > TOUCH_THRESHOLD) {             // pat on the head
+  bool held = HOLD_down();
+  if (held && !HOLD_wasTouching) {                         // a new pat on the head
     wake();
     if (tooManyPats()) { changeMood(-MOOD_ANNOYED); irritated(); }
-    else { changeMood(MOOD_PAT); rubIntoHand(); }
+    else { changeMood(MOOD_PAT); rubIntoHand(); if (HOLD_down()) HOLD_melt(); }
+    held = HOLD_down();
   }
+  HOLD_wasTouching = held;
 
   int a = analogRead(PIN_MIC), b = analogRead(PIN_MIC);    // crude clap check: big jump
   if (millis() > micQuietUntil && (abs(a - b) > CLAP_LEVEL || a > 3900)) {

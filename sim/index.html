@@ -36,7 +36,7 @@
 <body>
 <main>
   <h1>Bob, live</h1>
-  <p class="sub">Pat his head. Clap. Leave him alone and he naps.</p>
+  <p class="sub">Pat his head (hold it there and he melts). Clap. Leave him alone and he naps.</p>
   <div class="bob">
     <div class="ear l" id="earL"></div><div class="ear r" id="earR"></div>
     <div class="head" id="head" role="button" aria-label="Pat Bob's head"><canvas id="face" width="240" height="240"></canvas></div>
@@ -69,7 +69,8 @@ const C = { EAR_TILT:25, TAIL_SWAY:45, TAIL_FLICK:40, RUB_SHIFT:8, RUB_STEPS:6, 
             NIGHT_FROM:23, NIGHT_TO:6, MORNING_TO:10, NIGHT_BLINK_SLOW:2, NIGHT_BLINK_SHUT_MS:350,
             NIGHT_YAWN_MIN_MS:40000, NIGHT_YAWN_MAX_MS:90000, NIGHT_NAP_DIV:2, MORNING_NAP_MUL:2,
             LOOK_SHIFT:14, LOOK_MS:700, SIGH_HI:320, SIGH_LO:140, SIGH_MS:600,
-            PAW_X:150, PAW_R:26, PAW_TAPS:2, PAW_UP:70, DOZE_MS:900 };
+            PAW_X:150, PAW_R:26, PAW_TAPS:2, PAW_UP:70, DOZE_MS:900,
+            HOLD_EAR:30, HOLD_TAIL:12, HOLD_STEP_MS:450, HOLD_MAX_MS:30000 };
 const SPARK = [[77,84,4],[70,97,2],[157,84,4],[150,97,2]];
 const CROP = [45, 285, 290, 290];            // same crop as face/make_faces_h.py
 
@@ -243,6 +244,22 @@ async function bored() {
   draw('half'); await sleep(C.DOZE_MS);
 }
 
+// hand still on his head after the rub: he melts into it until the hand lifts (same as HOLD_melt in bob.ino)
+let holding = false;   // the pointer is down on his head
+async function melt() {
+  status('Melting into your hand...');
+  draw('blink'); ears(-C.HOLD_EAR, C.HOLD_EAR);
+  for (let t0 = performance.now(), i = 0; holding && performance.now() - t0 < C.HOLD_MAX_MS; i++) {
+    tail(i % 2 ? C.HOLD_TAIL : -C.HOLD_TAIL);
+    purr(true, i % 2 ? C.PURR_HIGH : C.PURR_LOW);
+    await sleep(C.HOLD_STEP_MS);
+  }
+  purr(false); restEars(); tail(0);
+  micQuietUntil = performance.now() + 600;
+  open();
+  lastActivity = lastDecay = performance.now();
+}
+
 // remember this pat; true if it's the IRRITATE_PATS-th one inside IRRITATE_WINDOW_MS
 let patTimes = [];   // newest first
 function tooManyPats() {
@@ -320,7 +337,7 @@ async function pat() {
   await act(async () => {
     await wake();
     if (tooManyPats()) { setMood(-C.MOOD_ANNOYED); status('Too many pats. He is irritated.'); await irritated(); status('He calmed down.'); }
-    else { setMood(C.MOOD_PAT); status('Purring.'); await rub(); status('He liked that.'); }
+    else { setMood(C.MOOD_PAT); status('Purring.'); await rub(); if (holding) await melt(); status('He liked that.'); }
   });
 }
 async function clap() {
@@ -390,7 +407,8 @@ document.addEventListener('pointerdown', async () => {
   await act(() => meow(0));                    // hello, like on power-up
 }, { once: false });
 
-$('head').addEventListener('pointerdown', e => { if (started) pat(); });
+$('head').addEventListener('pointerdown', e => { holding = true; if (started) pat(); });
+for (const ev of ['pointerup', 'pointerleave', 'pointercancel']) $('head').addEventListener(ev, () => { holding = false; });
 $('clapBtn').addEventListener('click', clap);
 document.addEventListener('keydown', e => { if (e.code === 'Space') { e.preventDefault(); clap(); } });
 $('napBtn').addEventListener('click', () => { lastActivity -= sleepAfter(); });   // he gets bored first, then naps
